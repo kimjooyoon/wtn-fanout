@@ -1,0 +1,56 @@
+{
+  "name": "origin",
+  "on": {
+    "push": {
+      "branches": [
+        "main",
+        "work/**"
+      ]
+    },
+    "pull_request": {
+      "branches": [
+        "main"
+      ]
+    }
+  },
+  "permissions": {
+    "contents": "read"
+  },
+  "jobs": {
+    "snapshot": {
+      "runs-on": "ubuntu-24.04-arm",
+      "timeout-minutes": 8,
+      "env": {
+        "CARGO_INCREMENTAL": "0",
+        "CARGO_PROFILE_TEST_DEBUG": "0",
+        "CARGO_PROFILE_DEV_DEBUG": "0"
+      },
+      "steps": [
+        {
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "fetch-depth": 0,
+            "persist-credentials": false
+          }
+        },
+        {
+          "run": "cargo fmt --manifest-path verify/Cargo.toml --check"
+        },
+        {
+          "run": "cargo clippy --locked --manifest-path verify/Cargo.toml --all-targets -- -D warnings"
+        },
+        {
+          "run": "cargo test --locked --offline --manifest-path verify/Cargo.toml"
+        },
+        {
+          "run": "cargo run --locked --offline --quiet --manifest-path verify/Cargo.toml -- source"
+        },
+        {
+          "name": "v1.0.0",
+          "shell": "bash",
+          "run": "set -euo pipefail\ncurl --disable --silent --show-error --fail --proto '=https' --proto-redir '=https' --location --max-redirs 3 --max-time 60 --max-filesize 7279 'https://github.com/kimjooyoon/wtn-fanout/releases/download/v1.0.0/wtn-fanout.mcpb' | cargo run --locked --offline --quiet --manifest-path verify/Cargo.toml -- archive"
+        }
+      ]
+    }
+  }
+}
