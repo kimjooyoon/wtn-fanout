@@ -1,5 +1,5 @@
 use crate::{FILES, Result, ensure};
-use std::{fs, path::Path, process::Command};
+use std::{fs, io::Read, path::Path, process::Command};
 
 pub const TAG: &str = "b716b993ba954422fff7844b271cef3e7b9b446b";
 pub const SNAPSHOT: &str = "eeb0c3a7df789f09e77c1e60fb00fe1b7aaf595e";
@@ -9,6 +9,7 @@ fn git(args: &[&str]) -> Result<Vec<u8>> {
     let out = Command::new("git")
         .arg("--no-replace-objects")
         .args(args)
+        .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
@@ -38,7 +39,22 @@ fn same(path: &Path, bytes: &[u8]) -> Result<()> {
         meta.is_file() && meta.len() == bytes.len() as u64,
         "file_type_size",
     )?;
-    ensure(fs::read(path).is_ok_and(|v| v == bytes), "working_copy")
+    let mut input = Vec::with_capacity(bytes.len() + 1);
+    fs::File::open(path)
+        .map_err(|_| "working_copy")?
+        .take(bytes.len() as u64 + 1)
+        .read_to_end(&mut input)
+        .map_err(|_| "working_copy")?;
+    ensure(input == bytes, "working_copy")
+}
+
+pub fn bundle(base: &Path, members: &[Vec<u8>; 3]) -> Result<()> {
+    exact_dir(base, &["manifest.json", "server"])?;
+    exact_dir(&base.join("server"), &["main.mjs", "wtn.fanout.mjs"])?;
+    for (member, (name, _)) in members.iter().zip(FILES) {
+        same(&base.join(name), member)?;
+    }
+    Ok(())
 }
 
 pub fn read() -> Result<(Vec<u8>, [Vec<u8>; 3])> {
@@ -64,12 +80,10 @@ pub fn read() -> Result<(Vec<u8>, [Vec<u8>; 3])> {
             .is_ok_and(|m| m.is_dir()),
         "directory",
     )?;
-    exact_dir(base, &["manifest.json", "server"])?;
-    exact_dir(&base.join("server"), &["main.mjs", "wtn.fanout.mjs"])?;
     let mut members = [Vec::new(), Vec::new(), Vec::new()];
     for (member, (name, _)) in members.iter_mut().zip(FILES) {
         *member = git(&["show", &format!("{SNAPSHOT}:{ROOT}/{name}")])?;
-        same(&base.join(name), member)?;
     }
+    bundle(base, &members)?;
     Ok((descriptor, members))
 }

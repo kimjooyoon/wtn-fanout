@@ -5,7 +5,7 @@ mod tests;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{env, io, process::ExitCode};
+use std::{env, io, path::Path, process::ExitCode};
 
 type Result<T> = std::result::Result<T, &'static str>;
 const PIN: &str = "da55ddf7290b4726a32ec160b4c778a61569283b1f81d3dde0fc34c7a21526f4";
@@ -82,9 +82,43 @@ fn verify(descriptor: &[u8], files: &[Vec<u8>; 3], reader: Option<impl io::Read>
     }))
 }
 
+// Run a separately reviewed binary outside the candidate. These modes need neither Git
+// nor the source checkout. The pinned descriptor still binds every embedded member.
+fn consumer(bundle: Option<&Path>) -> Result<Value> {
+    let members = [
+        include_bytes!("../../origin/v1.0.0/manifest.json").to_vec(),
+        include_bytes!("../../origin/v1.0.0/server/main.mjs").to_vec(),
+        include_bytes!("../../origin/v1.0.0/server/wtn.fanout.mjs").to_vec(),
+    ];
+    let mut evidence = verify(
+        include_bytes!("../../server.json"),
+        &members,
+        bundle.is_none().then(|| io::stdin().lock()),
+    )?;
+    if let Some(dir) = bundle {
+        history::bundle(dir, &members)?;
+        evidence["bundle_matched"] = json!(true);
+    }
+    evidence["scope"] = json!("offline_package_content");
+    evidence["history_checked"] = json!(false);
+    Ok(evidence)
+}
+
 fn run() -> Result<Value> {
     let mut args = env::args_os().skip(1);
     let arg = args.next().ok_or("command")?;
+    if arg == "update" || arg == "upgrade" {
+        return Err("untrusted_update");
+    }
+    if arg == "bundle" {
+        let dir = args.next().ok_or("command")?;
+        ensure(args.next().is_none(), "command")?;
+        return consumer(Some(Path::new(&dir)));
+    }
+    if arg == "package" {
+        ensure(args.next().is_none(), "command")?;
+        return consumer(None);
+    }
     ensure(
         (arg == "source" || arg == "archive") && args.next().is_none(),
         "command",
@@ -98,17 +132,29 @@ fn run() -> Result<Value> {
 }
 
 fn main() -> ExitCode {
-    match run() {
-        Ok(evidence) => {
-            println!("{evidence}");
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            println!(
-                "{}",
-                json!({"kind":KIND,"ok":false,"error":error,"authority":[],"pq_authorized":false})
-            );
-            ExitCode::from(2)
-        }
+    let (mut reply, status) = match run() {
+        Ok(evidence) => (evidence, ExitCode::SUCCESS),
+        Err(error) => (
+            json!({"kind":KIND,"ok":false,"error":error,"authority":[],"pq_authorized":false}),
+            ExitCode::from(2),
+        ),
+    };
+    reply["decision"] = if reply["ok"] == true {
+        json!("review_only")
+    } else {
+        json!("hold")
+    };
+    reply["update_policy"] = json!({"v":1,"signature":"ML-DSA-87","oid":"2.16.840.1.101.3.4.3.19","trusted_issuer":null,"allow_fallback":false});
+    for field in [
+        "automatic_update",
+        "update",
+        "install",
+        "run",
+        "sign",
+        "pay",
+    ] {
+        reply[field] = json!(false);
     }
+    println!("{reply}");
+    status
 }

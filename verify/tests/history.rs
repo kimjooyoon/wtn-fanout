@@ -9,13 +9,17 @@ impl Drop for Copy {
 }
 
 impl Copy {
-    fn clone(tags: bool) -> Self {
+    fn empty() -> Self {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let serial = NEXT.fetch_add(1, Ordering::Relaxed);
         let temp = env::temp_dir().join(format!("fanout-{}-{serial}", std::process::id()));
         fs::create_dir(&temp).unwrap();
-        let copy = Self(temp);
+        Self(temp)
+    }
+
+    fn clone(tags: bool) -> Self {
+        let copy = Self::empty();
         let mut git = Command::new("git");
         git.args(["clone", "--quiet", "--no-hardlinks", "--local"]);
         if !tags {
@@ -28,7 +32,7 @@ impl Copy {
         copy
     }
 
-    fn check(&self, args: &[&str], error: Option<&str>) {
+    fn check(&self, args: &[&str], error: Option<&str>) -> Value {
         let run = Command::new(env!("CARGO_BIN_EXE_wtn-fanout-origin"))
             .current_dir(&self.0)
             .args(args)
@@ -45,6 +49,21 @@ impl Copy {
         assert_eq!(reply["pq_authorized"], false);
         assert_eq!(reply["authority"], json!([]));
         assert_eq!(reply["error"].as_str(), error);
+        for field in [
+            "automatic_update",
+            "update",
+            "install",
+            "run",
+            "sign",
+            "pay",
+        ] {
+            assert_eq!(reply[field], false);
+        }
+        assert_eq!(
+            reply["update_policy"],
+            json!({"v":1,"signature":"ML-DSA-87","oid":"2.16.840.1.101.3.4.3.19","trusted_issuer":null,"allow_fallback":false})
+        );
+        reply
     }
 }
 
@@ -82,4 +101,35 @@ fn a_working_copy_cannot_substitute_for_the_reviewed_bytes() {
         std::os::unix::fs::symlink(identical, path).unwrap();
         repo.check(&["source"], Some("file_type_size"));
     }
+}
+
+#[test]
+fn standalone_checks_never_trust_the_candidate_or_an_update_request() {
+    let bundle = Copy::empty();
+    fs::create_dir(bundle.0.join("server")).unwrap();
+    let origin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../origin/v1.0.0");
+    for file in ["manifest.json", "server/main.mjs", "server/wtn.fanout.mjs"] {
+        fs::copy(origin.join(file), bundle.0.join(file)).unwrap();
+    }
+    let check = |args: &[&str], error| bundle.check(args, error);
+    let reply = check(&["bundle", "."], None);
+    assert_eq!(reply["history_checked"], false);
+    assert_eq!(reply["archive_matched"], Value::Null);
+    assert_eq!(reply["bundle_matched"], true);
+    assert_eq!(reply["decision"], "review_only");
+    check(&["package"], Some("archive_size"));
+    check(&["bundle"], Some("command"));
+    check(&["bundle", ".", "--update"], Some("command"));
+    check(&["package", "--update"], Some("command"));
+    for suite in ["ML-DSA-87", "ML-DSA-65", "Ed25519"] {
+        check(&["update", suite], Some("untrusted_update"));
+    }
+    check(&["upgrade"], Some("untrusted_update"));
+    let member = bundle.0.join("server/main.mjs");
+    let mut bytes = fs::read(&member).unwrap();
+    bytes[0] ^= 1;
+    fs::write(&member, &bytes).unwrap();
+    check(&["bundle", "."], Some("working_copy"));
+    fs::write(bundle.0.join("other"), b"").unwrap();
+    check(&["bundle", "."], Some("extra_member"));
 }
